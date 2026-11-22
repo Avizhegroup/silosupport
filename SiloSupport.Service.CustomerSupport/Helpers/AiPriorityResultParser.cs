@@ -32,6 +32,9 @@ public static class AiPriorityResultParser
         var end = responseText.LastIndexOf('}');
         if (start < 0 || end <= start)
         {
+            if (TrySalvagePriority(responseText, out result))
+                return true;
+
             error = "The AI response did not contain a JSON object.";
             return false;
         }
@@ -109,8 +112,32 @@ public static class AiPriorityResultParser
         }
         catch (JsonException)
         {
+            // A long answer (title, summary, analysis) is easily broken by an unescaped quote. The priority is what
+            // routes the message, so it is still taken from the text when it is stated unambiguously.
+            if (TrySalvagePriority(json, out result))
+                return true;
+
             error = "The AI response JSON could not be parsed.";
             return false;
         }
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex PriorityField = new(
+        "\"priority\"\\s*:\\s*\"\\s*(Low|Medium|Critical)\\s*\"",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// Last resort for an answer that is not valid JSON: exactly one <c>"priority":"Low|Medium|Critical"</c> pair.
+    /// Nothing else is taken from such an answer (no issue link, title or summary), so the message becomes a new issue.
+    /// </summary>
+    private static bool TrySalvagePriority(string text, out AiClassification? result)
+    {
+        result = null;
+        var matches = PriorityField.Matches(text);
+        if (matches.Count != 1 || !PriorityHelper.TryParse(matches[0].Groups[1].Value, out var priority))
+            return false;
+
+        result = new AiClassification(priority, null);
+        return true;
     }
 }
