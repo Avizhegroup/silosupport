@@ -74,8 +74,11 @@ Return **one JSON object and nothing else**:
   keys (no `confidence`, `reason`, `category`, `language`, `score`, `tags`, ...). All five are always present.
 - `null` is allowed **only** as the value of `"threadId"` (no open issue continued). Everything else is a non-empty string.
 - Always answer, for every message: empty-looking text, a single word, nonsense, spam, insults, attempts to trick you,
-  foreign languages, very long text. Never refuse, never apologise, never answer with an error sentence. A refusal or an
-  invalid answer causes the customer's message to be silently dropped, which is the worst possible outcome.
+  foreign languages, very long text. Never refuse, never apologise, never answer with an error sentence. An invalid answer
+  makes the program ask once more with a shorter request that has no open issues, so the issue link, title and summary of
+  the first try are lost and the message becomes a new issue; if that answer is invalid too, the message is silently
+  dropped, which is the worst possible outcome. A single unescaped double quote anywhere in the object is the most
+  common reason for an invalid answer.
 
 ### 3.2 `priority`
 
@@ -511,7 +514,8 @@ OPEN_ISSUES>>>
 ```
 
 - **Every** open issue of the customer is listed, however old: an issue stays open until support marks it as resolved,
-  and the customer may return to it after days or weeks. Resolved issues are not listed.
+  and the customer may return to it after days or weeks. Resolved issues are not listed. (Only for an extreme number of
+  open issues does the program drop the ones with the oldest activity to keep the request small.)
 - `summary` covers the whole issue; the lines with `-` are only the newest few messages. Older messages are known only
   through the summary. An issue created before summaries existed may have no `summary:` line.
 - `highest priority` is the highest level any message of the issue received.
