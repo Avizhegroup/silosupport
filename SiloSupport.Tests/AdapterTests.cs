@@ -403,6 +403,110 @@ public class SiloAiPriorityClassifierTests
         Assert.False(result.Succeeded);
     }
 
+    /// <summary>Returns the queued answers one per call (the last one repeats).</summary>
+    private sealed class SequenceAi : ISiloAiClient
+    {
+        private readonly Queue<RagChatResponse?> _answers;
+        private RagChatResponse? _last;
+
+        public SequenceAi(params RagChatResponse?[] answers) => _answers = new Queue<RagChatResponse?>(answers);
+
+        public List<string> Prompts { get; } = new();
+
+        public Task<Guid?> StartNewSessionAsync(RagDocType docType, CancellationToken cancellationToken) => Task.FromResult<Guid?>(null);
+
+        public Task<RagChatResponse?> SendAsync(Guid? conversationId, string message, RagDocType docType, CancellationToken cancellationToken)
+        {
+            Prompts.Add(message);
+            if (_answers.Count > 0)
+                _last = _answers.Dequeue();
+            return Task.FromResult(_last);
+        }
+
+        public Task<RagVoiceResponse?> SendVoiceAsync(Guid? conversationId, byte[] audio, string fileName, string contentType, RagDocType docType, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+    }
+
+    private static readonly ThreadContextDto[] OneOpenIssue =
+    {
+        new(7, "Server down", "The server is down.", new DateTime(2026, 11, 15, 8, 0, 0, DateTimeKind.Utc), 1, GroupPriority.Critical,
+            new[] { new ThreadContextMessageDto("the server is down", GroupPriority.Critical, new DateTime(2026, 11, 15, 7, 0, 0, DateTimeKind.Utc)) })
+    };
+
+    [Fact]
+    public async Task ClassifyAsync_WhenTheFullAnswerIsUnusable_RetriesWithTheMinimalRequest_AndTheMessageIsNotLost()
+    {
+        var ai = new SequenceAi(
+            new RagChatResponse { ResponseText = "Sorry, I cannot help with that." },
+            new RagChatResponse { ResponseText = "{\"priority\":\"Critical\",\"analysis\":\"down\"}" });
+
+        var result = await new SiloAiPriorityClassifier(ai, NullLogger<SiloAiPriorityClassifier>.Instance)
+            .ClassifyAsync("still down", OneOpenIssue, CancellationToken.None);
+
+        Assert.True(result.Succeeded);
+        Assert.Equal(GroupPriority.Critical, result.Priority);
+        Assert.Null(result.ThreadId);
+        Assert.Equal(2, ai.Prompts.Count);
+        Assert.Contains("[issue 7]", ai.Prompts[0]);
+        Assert.DoesNotContain("OPEN_ISSUES", ai.Prompts[1]);
+        Assert.Contains("still down", ai.Prompts[1]);
+    }
+
+    [Fact]
+    public async Task ClassifyAsync_WhenTheAiRespondsWithAnErrorStatusFirst_StillTriesTheMinimalRequest()
+    {
+        var ai = new SequenceAi(
+            new RagChatResponse { StatusCode = HttpStatusCode.BadRequest },
+            new RagChatResponse { ResponseText = "{\"priority\":\"Low\"}" });
+
+        var result = await new SiloAiPriorityClassifier(ai, NullLogger<SiloAiPriorityClassifier>.Instance)
+            .ClassifyAsync("hello", Array.Empty<ThreadContextDto>(), CancellationToken.None);
+
+        Assert.True(result.Succeeded);
+        Assert.Equal(GroupPriority.Low, result.Priority);
+    }
+
+    [Fact]
+    public async Task ClassifyAsync_WhenBothRequestsFail_FailsAndAsksExactlyTwice()
+    {
+        var ai = new SequenceAi(new RagChatResponse { ResponseText = "no json here" });
+
+        var result = await new SiloAiPriorityClassifier(ai, NullLogger<SiloAiPriorityClassifier>.Instance)
+            .ClassifyAsync("x", OneOpenIssue, CancellationToken.None);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(2, ai.Prompts.Count);
+    }
+
+    [Fact]
+    public async Task ClassifyAsync_WhenTheFirstAnswerSucceeds_AsksOnlyOnce()
+    {
+        var ai = new SequenceAi(new RagChatResponse { ResponseText = "{\"priority\":\"Medium\"}" });
+
+        await new SiloAiPriorityClassifier(ai, NullLogger<SiloAiPriorityClassifier>.Instance)
+            .ClassifyAsync("x", OneOpenIssue, CancellationToken.None);
+
+        Assert.Single(ai.Prompts);
+    }
+
+    [Fact]
+    public async Task ClassifyAsync_AnAnswerWithBrokenJsonButAClearPriority_IsStillRouted()
+    {
+        // An unescaped quote inside the summary breaks the JSON; the priority is still stated unambiguously.
+        var ai = new SequenceAi(new RagChatResponse
+        {
+            ResponseText = "{\"priority\":\"Critical\",\"analysis\":\"a\",\"threadId\":null,\"title\":\"t\",\"summary\":\"The customer says \"it is down\" now\"}"
+        });
+
+        var result = await new SiloAiPriorityClassifier(ai, NullLogger<SiloAiPriorityClassifier>.Instance)
+            .ClassifyAsync("x", Array.Empty<ThreadContextDto>(), CancellationToken.None);
+
+        Assert.True(result.Succeeded);
+        Assert.Equal(GroupPriority.Critical, result.Priority);
+        Assert.Null(result.ThreadId);
+        Assert.Single(ai.Prompts);
+    }
+
     [Fact]
     public async Task ClassifyAsync_HttpErrorStatus_Fails()
     {
